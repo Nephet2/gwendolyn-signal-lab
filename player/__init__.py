@@ -1,1 +1,2 @@
-"""Signal Lab: standalone two-lane JSON player with funscript channel balance."""
+"""Offline Gwendolyn Signal Lab."""
+

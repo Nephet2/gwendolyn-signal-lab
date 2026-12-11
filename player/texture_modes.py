@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 
 
-MODES = ("Manual", "Reference JSON")
+MODES = ("Manual", "Reference JSON", "Funscript + JSON", "Funscript Orchestra", "MP3 File", "Gwendolyn")
 FIELDS = (
     ("Carrier (Hz)", "freq", 700),
     ("AM rate (Hz)", "amFreq", 2),
@@ -61,3 +61,20 @@ def intensity_offset(intensity, anchor):
 
 def banded_level(baseline, offset, low=0.0, high=100.0):
     return round(min(high, max(low, float(baseline) * (1.0 + clamp_offset(offset) / 100.0))), 3)
+
+
+def freq_to_color(freq_hz: float, min_hz: float = 500.0, max_hz: float = 1200.0) -> str:
+    """Map carrier frequency smoothly from indigo-blue (low/rough) -> teal (mid) -> warm amber (high/smooth)."""
+    span = max(1.0, float(max_hz) - float(min_hz))
+    t = max(0.0, min(1.0, (float(freq_hz) - float(min_hz)) / span))
+    if t <= 0.5:
+        u = t * 2.0
+        r = int(round(74 + (44 - 74) * u))
+        g = int(round(108 + (197 - 108) * u))
+        b = int(round(247 + (181 - 247) * u))
+    else:
+        u = (t - 0.5) * 2.0
+        r = int(round(44 + (245 - 44) * u))
+        g = int(round(197 + (166 - 197) * u))
+        b = int(round(181 + (35 - 181) * u))
+    return f"#{r:02x}{g:02x}{b:02x}"

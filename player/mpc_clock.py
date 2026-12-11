@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import base64
 import html
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -51,6 +52,134 @@ def _file_uri_to_path(uri: str | None) -> str | None:
         return os.path.normpath(path)
     except Exception:
         return None
+
+
+def _vlc_current_uri(node: object, current_id: str | int | None) -> str | None:
+    if isinstance(node, dict):
+        if current_id is not None and str(node.get("id")) == str(current_id) and node.get("uri"):
+            return str(node.get("uri"))
+        if str(node.get("current", "")).lower() == "current" and node.get("uri"):
+            return str(node.get("uri"))
+        children = node.get("children")
+        if isinstance(children, list):
+            for child in children:
+                found = _vlc_current_uri(child, current_id)
+                if found:
+                    return found
+    elif isinstance(node, list):
+        for item in node:
+            found = _vlc_current_uri(item, current_id)
+            if found:
+                return found
+    return None
+
+
+def _normalize_vlc_state(state_value: object) -> str:
+    text = str(state_value or "unknown").strip().lower()
+    if text in {"play", "playing"}:
+        return "playing"
+    if text in {"pause", "paused"}:
+        return "paused"
+    if text in {"stop", "stopped"}:
+        return "stopped"
+    return text or "unknown"
+
+
+def poll_vlc(host: str = "127.0.0.1", port: int = 8080, password: str = "") -> MediaSnapshot:
+    """Poll VLC's HTTP web interface (/requests/status.json and playlist.json)."""
+    base = f"http://{host}:{int(port)}"
+    auth = ("", password)
+    try:
+        status = json.loads(_http_text(base + "/requests/status.json", auth=auth))
+        if not isinstance(status, dict):
+            raise ValueError("Unexpected VLC status payload")
+        state = _normalize_vlc_state(status.get("state"))
+        raw_time = status.get("time")
+        raw_length = status.get("length")
+        raw_position = status.get("position")
+
+        dur: float | None = None
+        if raw_length is not None:
+            try:
+                parsed_dur = float(raw_length)
+                if math.isfinite(parsed_dur) and parsed_dur >= 0:
+                    dur = parsed_dur
+            except (TypeError, ValueError):
+                dur = None
+
+        pos: float | None = None
+        position_source: str | None = None
+        time_sec: float | None = None
+        if raw_time is not None:
+            try:
+                parsed_time = float(raw_time)
+                if math.isfinite(parsed_time) and parsed_time >= 0:
+                    time_sec = parsed_time
+            except (TypeError, ValueError):
+                time_sec = None
+
+        # VLC's `time` is whole seconds, while `position` (0..1) * `length` has
+        # sub-second precision. Use the fractional estimate when consistent with `time`.
+        if raw_position is not None and dur is not None and dur > 0:
+            try:
+                frac = float(raw_position)
+                if math.isfinite(frac) and 0.0 <= frac <= 1.0:
+                    candidate = frac * dur
+                    if time_sec is None or abs(candidate - time_sec) <= 1.5:
+                        pos = candidate
+                        position_source = "position_fraction"
+            except (TypeError, ValueError):
+                pass
+        if pos is None and time_sec is not None:
+            pos = time_sec
+            position_source = "time"
+
+        try:
+            rate = float(status.get("rate") or 1.0)
+            if not math.isfinite(rate) or rate <= 0:
+                rate = 1.0
+        except (TypeError, ValueError):
+            rate = 1.0
+
+        title = None
+        media_path = None
+        info = status.get("information")
+        if isinstance(info, dict):
+            category = info.get("category")
+            if isinstance(category, dict):
+                meta = category.get("meta")
+                if isinstance(meta, dict):
+                    title = str(meta.get("title") or meta.get("filename") or "") or None
+                    raw_path = meta.get("path") or meta.get("filename")
+                    if raw_path:
+                        raw_path_s = str(raw_path).strip()
+                        if raw_path_s.lower().startswith("file://"):
+                            media_path = _file_uri_to_path(raw_path_s)
+                        elif os.path.isabs(raw_path_s):
+                            media_path = os.path.normpath(raw_path_s)
+        try:
+            playlist = json.loads(_http_text(base + "/requests/playlist.json", auth=auth))
+            uri = _vlc_current_uri(playlist, status.get("currentplid"))
+            media_path = _file_uri_to_path(uri) or media_path
+        except Exception:
+            pass
+        if not title and media_path:
+            title = os.path.basename(media_path)
+        return MediaSnapshot(
+            "VLC",
+            True,
+            state,
+            pos,
+            dur,
+            rate,
+            media_path,
+            title,
+            raw_position=str(raw_time) if raw_time is not None else None,
+            raw_duration=str(raw_length) if raw_length is not None else None,
+            position_source=position_source,
+        )
+    except Exception as exc:
+        return MediaSnapshot("VLC", False, error=str(exc))
 
 
 def _parse_clock_value(text: str | None) -> float | None:

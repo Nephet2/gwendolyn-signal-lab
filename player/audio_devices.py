@@ -22,8 +22,21 @@ class AudioDevice:
         return f"{self.index}: {self.name}{suffix}"
 
 
+def _hostapi_rank(hostapi: str) -> int:
+    low = str(hostapi or "").lower()
+    if "wasapi" in low:
+        return 0
+    if "directsound" in low:
+        return 1
+    if "wdm" in low or "asio" in low:
+        return 2
+    if "mme" in low:
+        return 3
+    return 4
+
+
 def enumerate_output_devices() -> list[AudioDevice]:
-    """Enumerate the exact PortAudio endpoints used by the monitor."""
+    """Enumerate the exact PortAudio endpoints used by the monitor (WASAPI-first)."""
     try:
         import sounddevice as sd
         devices = list(sd.query_devices())
@@ -37,6 +50,7 @@ def enumerate_output_devices() -> list[AudioDevice]:
         api_index = int(item.get("hostapi", -1))
         api_name = str(apis[api_index].get("name", "")) if 0 <= api_index < len(apis) else ""
         result.append(AudioDevice(index, str(item.get("name") or f"Output {index}"), api_name))
+    result.sort(key=lambda d: (_hostapi_rank(d.hostapi), d.index))
     return result
 
 

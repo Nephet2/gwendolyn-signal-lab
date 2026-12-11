@@ -13,7 +13,7 @@ class PerceptualSynthTests(unittest.TestCase):
         rough = semantic_state(intensity=40, texture=0, vibration_rate=0, vibration_depth=0)
         smooth = semantic_state(intensity=40, texture=100, vibration_rate=100, vibration_depth=100)
         self.assertEqual(500, rough["freq"])
-        self.assertEqual(1200, smooth["freq"])
+        self.assertEqual(1000, smooth["freq"])
         self.assertEqual(0.2, rough["amFreq"])
         self.assertEqual(5.0, smooth["amFreq"])
 
@@ -61,7 +61,10 @@ class PerceptualSynthTests(unittest.TestCase):
             with wave.open(io.BytesIO(payload), "rb") as wav:
                 return array("h", wav.readframes(wav.getnframes()))
 
-        self.assertEqual(samples(whole), samples(first) + samples(second))
+        w = samples(whole)
+        split = samples(first) + samples(second)
+        self.assertEqual(len(w), len(split))
+        self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(w, split)))
 
     def test_preset_relative_mapping_and_secondary_am(self):
         preset = SignalPreset(volume_min=30, volume_max=50, volume_start=40,

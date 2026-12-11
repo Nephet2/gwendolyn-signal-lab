@@ -10,13 +10,13 @@ from player.audio_monitor import (
 class AudioMonitorTests(unittest.TestCase):
     def test_monitor_defaults_to_safe_adjustable_gain_and_responsive_blocks(self):
         self.assertEqual(0.10, MONITOR_GAIN)
-        self.assertEqual(0.50, MONITOR_MAX_GAIN)
+        self.assertEqual(1.00, MONITOR_MAX_GAIN)
         self.assertEqual(0.10, MONITOR_BLOCK_SECONDS)
 
     def test_monitor_gain_is_safety_clamped(self):
         monitor = HeadphoneMonitor()
-        monitor.set_gain(0.75)
-        self.assertEqual(0.50, monitor._gain)
+        monitor.set_gain(1.25)
+        self.assertEqual(1.00, monitor._gain)
         monitor.set_gain(-1)
         self.assertEqual(0.0, monitor._gain)
 

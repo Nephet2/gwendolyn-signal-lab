@@ -110,13 +110,17 @@ def gains(position, curve="Original balance"):
 
 
 def scale_stereo(frames, previous, current):
-    if previous == current == (1.0, 1.0):
+    if previous == current == (1.0, 1.0) or not frames:
         return frames
-    samples = array("h", frames)
-    count = len(samples) // 2
-    for i in range(count):
-        fraction = (i + 1) / count
-        for lane in range(2):
-            gain = previous[lane] + (current[lane] - previous[lane]) * fraction
-            samples[2*i + lane] = int(samples[2*i + lane] * gain)
-    return samples.tobytes()
+    import numpy as np
+
+    samples = np.frombuffer(frames, dtype="<i2").astype(np.float64).reshape(-1, 2)
+    count = len(samples)
+    if count == 0:
+        return frames
+    frac = (np.arange(count, dtype=np.float64) + 1.0) / count
+    gains = np.empty((count, 2), dtype=np.float64)
+    gains[:, 0] = previous[0] + (current[0] - previous[0]) * frac
+    gains[:, 1] = previous[1] + (current[1] - previous[1]) * frac
+    scaled = np.trunc(samples * gains).astype("<i2")
+    return scaled.tobytes()

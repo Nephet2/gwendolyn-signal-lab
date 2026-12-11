@@ -104,6 +104,7 @@ class DirectorState:
             "source": "none", "session": None, "position_ms": 0,
             "duration_ms": 0, "playing": False, "left_signal": None,
             "right_signal": None,
+            "external_audio": {"active": False, "file": None, "duration_ms": 0, "synth_controlled": True},
             "headphone_monitor": {
                 "armed": False, "audible": False, "gain_percent": 0.0,
                 "device": None,
@@ -121,7 +122,34 @@ class DirectorState:
         self.events: Queue[dict[str, Any]] = Queue()
         self.preset_store = preset_store or PresetStore()
 
+    def _external_audio_error(self) -> str | None:
+        with self._lock:
+            live = dict(self._live)
+        ext = live.get("external_audio") if isinstance(live.get("external_audio"), dict) else {}
+        if live.get("source") == "mp3_file" or ext.get("active"):
+            filename = ext.get("file")
+            label = f" ({filename})" if filename else ""
+            return (
+                f"Signal Lab is playing an external audio file{label}; "
+                "synth texture, level, and tempo changes do not modify the active MP3 waveform."
+            )
+        return None
+
+    def _non_gwendolyn_mode_error(self) -> str | None:
+        with self._lock:
+            live = dict(self._live)
+        mode = str(live.get("texture_mode") or "").strip()
+        if mode and mode != "Gwendolyn":
+            return f"Signal Lab is in {mode} mode; select Source mode 'Gwendolyn' first."
+        return None
+
     def apply(self, payload: Any) -> dict[str, Any]:
+        ext_error = self._external_audio_error()
+        if ext_error:
+            raise CommandError(ext_error)
+        mode_error = self._non_gwendolyn_mode_error()
+        if mode_error:
+            raise CommandError(mode_error)
         if self.modulation.active:
             raise CommandError("End autonomous modulation before replacing the source")
         command = validate_command(payload, self.preset_store)
@@ -132,6 +160,9 @@ class DirectorState:
         return result
 
     def modulation_start(self) -> dict:
+        ext_error = self._external_audio_error()
+        if ext_error:
+            raise CommandError(ext_error)
         with self._lock:
             live = dict(self._live)
         if (live.get("source") != "reference_session" or not live.get("playing")
@@ -141,6 +172,9 @@ class DirectorState:
         return {"ok": True, "modulation": self.modulation.snapshot()}
 
     def modulation_command(self, payload) -> dict:
+        ext_error = self._external_audio_error()
+        if ext_error:
+            raise CommandError(ext_error)
         if not isinstance(payload, dict):
             raise CommandError("Modulation command must be an object")
         with self._lock:
@@ -170,6 +204,9 @@ class DirectorState:
 
     def level(self, payload: Any) -> dict[str, Any]:
         """Request a level-only change inside Gwendolyn's band (percent from the baseline)."""
+        ext_error = self._external_audio_error()
+        if ext_error:
+            raise CommandError(ext_error)
         if not isinstance(payload, dict):
             raise CommandError("Level must be a JSON object")
         with self._lock:
@@ -179,11 +216,19 @@ class DirectorState:
         offsets = {}
         for lane in ("left", "right"):
             raw = payload.get(lane, payload.get("both"))
+            if raw is None:
+                continue
             if isinstance(raw, bool) or not isinstance(raw, (int, float)):
                 raise CommandError(f"{lane} must be a level offset in percent")
             if not -LEVEL_BAND_PERCENT <= float(raw) <= LEVEL_BAND_PERCENT:
                 raise CommandError(f"{lane} must be within {LEVEL_BAND_PERCENT:g}% of the baseline")
             offsets[lane] = round(float(raw), 3)
+        if not offsets:
+            raise CommandError("Specify left, right, or both level offset in percent")
+        if "left" in offsets and not band.get("left_enabled", True):
+            raise CommandError("Gwendolyn Channel A (left) level control is off")
+        if "right" in offsets and not band.get("right_enabled", True):
+            raise CommandError("Gwendolyn Channel B (right) level control is off")
         transition = payload.get("transition_seconds", 1.0)
         if isinstance(transition, bool) or not isinstance(transition, (int, float)) or not 0.2 <= float(transition) <= 5.0:
             raise CommandError("transition_seconds must be between 0.2 and 5")
@@ -192,9 +237,30 @@ class DirectorState:
             raise CommandError("hold must be true or false")
         request_id = str(payload.get("request_id") or f"level-{time.time_ns()}")[:100]
         result = {"ok": True, "status": "level_requested", "request_id": request_id,
-                  "left": offsets["left"], "right": offsets["right"], "transition_seconds": float(transition),
-                  "hold": hold}
+                  "left": offsets.get("left"), "right": offsets.get("right"),
+                  "transition_seconds": float(transition), "hold": hold}
         self.events.put({"type": "level", **result})
+        return result
+
+    def select_preset(self, payload: Any) -> dict[str, Any]:
+        """Select one of the semantic signal presets (e.g. Smoothest, Smooth, Normal, Rough, Roughest)."""
+        ext_error = self._external_audio_error()
+        if ext_error:
+            raise CommandError(ext_error)
+        if not isinstance(payload, dict) or not str(payload.get("name") or "").strip():
+            raise CommandError("Preset name is required")
+        name = str(payload["name"]).strip()
+        try:
+            preset = self.preset_store.select(name)
+        except KeyError as exc:
+            raise CommandError(f"Unknown preset: {name}") from exc
+        result = {
+            "ok": True,
+            "status": "preset_selected",
+            "name": preset.name,
+            "orchestra_style": preset.orchestra_style,
+        }
+        self.events.put({"type": "preset", **result})
         return result
 
     def update_live(self, payload: dict[str, Any]) -> None:
@@ -202,8 +268,9 @@ class DirectorState:
         allowed = {
             "source", "session", "position_ms", "duration_ms", "playing",
             "left_signal", "right_signal", "headphone_monitor", "ready_for_first_texture",
+            "ready_for_gwendolyn_start", "texture_mode", "safety_ramp_seconds",
             "director_texture_request_id", "texture_only_level", "reference_receipt", "monitor_state",
-            "level_band",
+            "level_band", "external_audio",
         }
         clean = {key: payload.get(key) for key in allowed if key in payload}
         clean["updated_at"] = time.time()
@@ -247,6 +314,9 @@ class DirectorState:
 
     def command_heart_tempo(self, payload: Any) -> dict[str, Any]:
         """Request a bounded GUI-owned heart-tempo override."""
+        ext_error = self._external_audio_error()
+        if ext_error:
+            raise CommandError(ext_error)
         if not isinstance(payload, dict):
             raise CommandError("Heart-tempo control must be an object")
         mode = str(payload.get("mode") or "").strip().lower()
@@ -347,19 +417,29 @@ def _handler(state: DirectorState):
                 elif path == "/v1/director/command":
                     self._send(200, state.apply(payload))
                 elif path == "/v1/director/reference/reserve":
-                    rotation = getattr(state, "reference_rotation", None)
-                    self._send(200, rotation.reserve() if rotation else {"ok": False, "error": "rotation_disabled"})
+                    ext_error = state._external_audio_error()
+                    if ext_error:
+                        self._send(400, {"ok": False, "error": "external_audio_active", "message": ext_error})
+                    else:
+                        rotation = getattr(state, "reference_rotation", None)
+                        self._send(200, rotation.reserve() if rotation else {"ok": False, "error": "rotation_disabled"})
                 elif path == "/v1/director/reference/commit":
-                    rotation = getattr(state, "reference_rotation", None)
-                    token = payload.get("token") if isinstance(payload, dict) else None
-                    live = state.snapshot().get("live") or {}
-                    choice = rotation.commit(token) if rotation and live.get("playing") else None
-                    if choice:
-                        lane, session = choice
-                        state.events.put({"type": "reference_texture", "lane": lane, "session": session, "token": token})
-                    self._send(200, {"ok": bool(choice)})
+                    ext_error = state._external_audio_error()
+                    if ext_error:
+                        self._send(400, {"ok": False, "error": "external_audio_active", "message": ext_error})
+                    else:
+                        rotation = getattr(state, "reference_rotation", None)
+                        token = payload.get("token") if isinstance(payload, dict) else None
+                        live = state.snapshot().get("live") or {}
+                        choice = rotation.commit(token) if rotation and live.get("playing") else None
+                        if choice:
+                            lane, session = choice
+                            state.events.put({"type": "reference_texture", "lane": lane, "session": session, "token": token})
+                        self._send(200, {"ok": bool(choice)})
                 elif path == "/v1/director/level":
                     self._send(200, state.level(payload))
+                elif path == "/v1/director/preset":
+                    self._send(200, state.select_preset(payload))
                 elif path == "/v1/director/neutral":
                     reason = payload.get("reason", "Local neutral") if isinstance(payload, dict) else "Local neutral"
                     self._send(200, state.neutral(reason))

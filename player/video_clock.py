@@ -1,4 +1,6 @@
-"""Read-only playback clocks for the isolated Signal Lab trial."""
+"""Read-only playback clocks (MPC-HC, VLC, HereSphere) for Signal Lab."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 import json
 import math
@@ -7,7 +9,30 @@ import struct
 import time
 from threading import Event, Thread
 
-from .mpc_clock import poll_mpc
+from .mpc_clock import MediaSnapshot, poll_mpc, poll_vlc
+
+
+VIDEO_PLAYERS = ("MPC-HC", "VLC", "HereSphere", "MFP")
+PLAYER_DEFAULT_PORTS = {
+    "MPC-HC": 13579,
+    "VLC": 8080,
+    "HereSphere": 23554,
+    "MFP": 12355,
+}
+SYNC_OFFSET_MIN_MS = -1000
+SYNC_OFFSET_MAX_MS = 1000
+
+
+def default_port(player: str) -> int:
+    return PLAYER_DEFAULT_PORTS.get(player, 13579)
+
+
+def clamp_sync_offset_ms(offset_ms: int | float) -> int:
+    try:
+        value = int(round(float(offset_ms)))
+    except (TypeError, ValueError):
+        return 0
+    return max(SYNC_OFFSET_MIN_MS, min(SYNC_OFFSET_MAX_MS, value))
 
 
 @dataclass(frozen=True)
@@ -19,7 +44,7 @@ class Tick:
     rate: float = 1.0
 
 
-def here_tick(data):
+def here_tick(data) -> Tick | None:
     if not isinstance(data, dict):
         raise ValueError("Expected a timestamp object")
     resource = data.get("resource") or data.get("path")
@@ -31,38 +56,83 @@ def here_tick(data):
     rate = data.get("playbackSpeed", 1.0)
     if type(rate) not in (int, float) or not math.isfinite(rate) or rate <= 0:
         rate = 1.0
-    return Tick(round(position * 1000), state == 0, resource, time.monotonic(), rate)
+    return Tick(round(position * 1000), state == 0, resource, time.monotonic(), float(rate))
+
+
+def snapshot_to_tick(state: MediaSnapshot, received: float | None = None) -> Tick | None:
+    if not state.connected or state.state not in ("playing", "paused"):
+        return None
+    if state.position_seconds is None or not math.isfinite(state.position_seconds) or state.position_seconds < 0:
+        return None
+    resource = (state.media_path or state.title or "").strip()
+    if not resource:
+        return None
+    rate = state.rate if math.isfinite(state.rate) and state.rate > 0 else 1.0
+    return Tick(
+        round(state.position_seconds * 1000),
+        state.state == "playing",
+        resource,
+        time.monotonic() if received is None else received,
+        float(rate),
+    )
+
+
+def project_position_ms(tick: Tick, now: float, sync_offset_ms: int = 0) -> int:
+    """Project a clock tick forward to `now` and apply clamped sync offset."""
+    elapsed = min(0.25, max(0.0, now - tick.received)) if tick.playing else 0.0
+    projected = tick.position_ms + round(elapsed * tick.rate * 1000.0) + clamp_sync_offset_ms(sync_offset_ms)
+    return max(0, projected)
 
 
 class VideoClock:
-    def __init__(self, player, host, port):
-        self.player, self.host, self.port = player, host, port
-        self.latest = None
+    def __init__(
+        self,
+        player: str,
+        host: str,
+        port: int,
+        password: str = "",
+        sync_offset_ms: int = 0,
+    ) -> None:
+        self.player = player
+        self.host = host
+        self.port = int(port)
+        self.password = str(password or "")
+        self.sync_offset_ms = clamp_sync_offset_ms(sync_offset_ms)
+        self.latest: Tick | None = None
+        self.last_error: str | None = None
         self.stop = Event()
         Thread(target=self.run, daemon=True, name="signal-lab-video-clock").start()
 
-    def run(self):
+    def set_sync_offset_ms(self, offset_ms: int | float) -> int:
+        self.sync_offset_ms = clamp_sync_offset_ms(offset_ms)
+        return self.sync_offset_ms
+
+    def effective_position_ms(self, tick: Tick, now: float | None = None) -> int:
+        return project_position_ms(tick, time.monotonic() if now is None else now, self.sync_offset_ms)
+
+    def run(self) -> None:
         while not self.stop.is_set():
             try:
                 if self.player == "MPC-HC":
                     state = poll_mpc(self.host, self.port)
-                    if (state.connected and state.media_path and state.position_seconds is not None
-                            and math.isfinite(state.position_seconds) and state.position_seconds >= 0
-                            and state.state in ("playing", "paused")):
-                        rate = state.rate if math.isfinite(state.rate) and state.rate > 0 else 1.0
-                        self.latest = Tick(round(state.position_seconds * 1000), state.state == "playing",
-                                           state.media_path, time.monotonic(), rate)
-                    else:
-                        self.latest = None
+                    self.last_error = state.error if not state.connected else None
+                    self.latest = snapshot_to_tick(state)
+                elif self.player == "VLC":
+                    state = poll_vlc(self.host, self.port, self.password)
+                    self.last_error = state.error if not state.connected else None
+                    self.latest = snapshot_to_tick(state)
                 else:
+                    self.last_error = None
                     self.read_heresphere()
-            except (OSError, ValueError, UnicodeError, OverflowError):
+            except (OSError, ValueError, UnicodeError, OverflowError) as exc:
+                self.last_error = str(exc)
                 self.latest = None
-            self.stop.wait(.15 if self.player == "MPC-HC" else .5)
+            interval = 0.10 if self.player in ("MPC-HC", "VLC") else 0.5
+            self.stop.wait(interval)
 
-    def read_heresphere(self):
-        with socket.create_connection((self.host, self.port), timeout=.75) as sock:
-            sock.settimeout(.25)
+    def read_heresphere(self) -> None:
+        with socket.create_connection((self.host, self.port), timeout=0.75) as sock:
+            sock.settimeout(0.25)
             pending = bytearray()
             next_ping = time.monotonic()
             while not self.stop.is_set():
@@ -84,6 +154,6 @@ class VideoClock:
                     if len(pending) < 4 + length:
                         break
                     if length:
-                        self.latest = here_tick(json.loads(bytes(pending[4:4+length])))
-                    del pending[:4+length]
+                        self.latest = here_tick(json.loads(bytes(pending[4:4 + length])))
+                    del pending[:4 + length]
             self.latest = None

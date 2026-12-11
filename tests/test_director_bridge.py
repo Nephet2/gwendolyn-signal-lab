@@ -23,8 +23,8 @@ class DirectorBridgeTests(unittest.TestCase):
     def test_validation_produces_independent_lanes(self):
         with tempfile.TemporaryDirectory() as folder:
             applied = validate_command(COMMAND, PresetStore(Path(folder) / "presets.json"))
-            self.assertEqual(920, applied.left_signal["freq"])
-            self.assertEqual(780, applied.right_signal["freq"])
+            self.assertEqual(800.0, applied.left_signal["freq"])
+            self.assertEqual(700.0, applied.right_signal["freq"])
             self.assertFalse(applied.audio_enabled)
 
     def test_out_of_range_command_is_rejected(self):

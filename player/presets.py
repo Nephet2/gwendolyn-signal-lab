@@ -12,9 +12,9 @@ PRESET_PATH = Path(__file__).resolve().parents[1] / "signal_presets.json"
 
 @dataclass(frozen=True)
 class SignalPreset:
-    name: str = "Balanced 500–1200"
+    name: str = "Normal"
     frequency_min_hz: float = 500.0
-    frequency_max_hz: float = 1200.0
+    frequency_max_hz: float = 1000.0
     frequency_start_hz: float = 700.0
     volume_min: float = 20.0
     volume_max: float = 60.0
@@ -32,9 +32,114 @@ class SignalPreset:
     transition_min_seconds: float = 5.0
     transition_max_seconds: float = 15.0
     session_duration_minutes: float = 45.0
+    orchestra_style: str = "velvet_unison"
 
 
-NUMERIC_FIELDS = tuple(field.name for field in fields(SignalPreset) if field.name != "name")
+NUMERIC_FIELDS = tuple(field.name for field in fields(SignalPreset) if field.name not in ("name", "orchestra_style"))
+
+
+DEFAULT_SEMANTIC_PRESETS: tuple[SignalPreset, ...] = (
+    SignalPreset(
+        name="Smoothest",
+        frequency_min_hz=500.0,
+        frequency_max_hz=900.0,
+        frequency_start_hz=650.0,
+        volume_min=15.0,
+        volume_max=55.0,
+        volume_start=35.0,
+        fm_depth_min_percent=2.0,
+        fm_depth_max_percent=12.0,
+        am_depth_min_percent=6.0,
+        am_depth_max_percent=22.0,
+        am_rate_min_hz=0.2,
+        am_rate_max_hz=2.5,
+        secondary_am_depth_min_percent=6.0,
+        secondary_am_depth_max_percent=18.0,
+        secondary_am_rate_min_hz=0.05,
+        secondary_am_rate_max_hz=0.8,
+        orchestra_style="tidal_surge",
+    ),
+    SignalPreset(
+        name="Smooth",
+        frequency_min_hz=500.0,
+        frequency_max_hz=950.0,
+        frequency_start_hz=680.0,
+        volume_min=20.0,
+        volume_max=60.0,
+        volume_start=38.0,
+        fm_depth_min_percent=6.0,
+        fm_depth_max_percent=20.0,
+        am_depth_min_percent=10.0,
+        am_depth_max_percent=30.0,
+        am_rate_min_hz=0.2,
+        am_rate_max_hz=3.5,
+        secondary_am_depth_min_percent=8.0,
+        secondary_am_depth_max_percent=20.0,
+        secondary_am_rate_min_hz=0.05,
+        secondary_am_rate_max_hz=1.2,
+        orchestra_style="velvet_unison",
+    ),
+    SignalPreset(
+        name="Normal",
+        frequency_min_hz=500.0,
+        frequency_max_hz=1000.0,
+        frequency_start_hz=700.0,
+        volume_min=20.0,
+        volume_max=60.0,
+        volume_start=40.0,
+        fm_depth_min_percent=10.0,
+        fm_depth_max_percent=30.0,
+        am_depth_min_percent=12.0,
+        am_depth_max_percent=36.0,
+        am_rate_min_hz=0.2,
+        am_rate_max_hz=5.0,
+        secondary_am_depth_min_percent=8.0,
+        secondary_am_depth_max_percent=24.0,
+        secondary_am_rate_min_hz=0.05,
+        secondary_am_rate_max_hz=1.5,
+        orchestra_style="hemiola_weave",
+    ),
+    SignalPreset(
+        name="Rough",
+        frequency_min_hz=500.0,
+        frequency_max_hz=1000.0,
+        frequency_start_hz=740.0,
+        volume_min=25.0,
+        volume_max=70.0,
+        volume_start=45.0,
+        fm_depth_min_percent=15.0,
+        fm_depth_max_percent=42.0,
+        am_depth_min_percent=18.0,
+        am_depth_max_percent=55.0,
+        am_rate_min_hz=0.4,
+        am_rate_max_hz=7.0,
+        secondary_am_depth_min_percent=10.0,
+        secondary_am_depth_max_percent=28.0,
+        secondary_am_rate_min_hz=0.1,
+        secondary_am_rate_max_hz=2.0,
+        orchestra_style="octave_counterpoint",
+    ),
+    SignalPreset(
+        name="Roughest",
+        frequency_min_hz=500.0,
+        frequency_max_hz=1000.0,
+        frequency_start_hz=780.0,
+        volume_min=25.0,
+        volume_max=75.0,
+        volume_start=48.0,
+        fm_depth_min_percent=20.0,
+        fm_depth_max_percent=60.0,
+        am_depth_min_percent=24.0,
+        am_depth_max_percent=75.0,
+        am_rate_min_hz=0.6,
+        am_rate_max_hz=10.0,
+        secondary_am_depth_min_percent=12.0,
+        secondary_am_depth_max_percent=35.0,
+        secondary_am_rate_min_hz=0.15,
+        secondary_am_rate_max_hz=2.5,
+        orchestra_style="syncopated_spark",
+    ),
+)
 
 
 def validate_preset(value: SignalPreset | dict[str, Any]) -> SignalPreset:
@@ -42,9 +147,11 @@ def validate_preset(value: SignalPreset | dict[str, Any]) -> SignalPreset:
         preset = value
     elif isinstance(value, dict):
         try:
-            preset = SignalPreset(name=str(value.get("name") or "Unnamed preset")[:80], **{
-                key: float(value[key]) for key in NUMERIC_FIELDS
-            })
+            preset = SignalPreset(
+                name=str(value.get("name") or "Unnamed preset")[:80],
+                orchestra_style=str(value.get("orchestra_style") or "velvet_unison")[:48],
+                **{key: float(value[key]) for key in NUMERIC_FIELDS},
+            )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("Preset contains a missing or non-numeric field") from exc
     else:
@@ -102,10 +209,17 @@ class PresetStore:
                 except Exception:
                     self._presets = {}
             if not self._presets:
-                default = SignalPreset()
-                self._presets = {default.name: default}
-                self._active = default.name
+                self._presets = {item.name: item for item in DEFAULT_SEMANTIC_PRESETS}
+                self._active = "Normal"
                 self.save()
+            else:
+                added = False
+                for item in DEFAULT_SEMANTIC_PRESETS:
+                    if item.name not in self._presets:
+                        self._presets[item.name] = item
+                        added = True
+                if added:
+                    self.save()
 
     def save(self) -> None:
         with self._lock:
